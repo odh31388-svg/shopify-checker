@@ -32,11 +32,10 @@ from gate import (
     clear_user_proxies,
 )
 
-
 API_ID       = 26774159
 API_HASH     = "f1206f51848bee565852527197bc3c81"
-BOT_TOKEN    = "BOT_TOKEN"
-ADMIN_ID     = 8274894175
+BOT_TOKEN    = "8737048355:AAFOwf4kfhN26qs4D7AmFgh3pTt4RYTrlNg"
+ADMIN_ID     = 8124790996
 LOG_GROUP_ID = -1003747564615
 MAX_CARDS    = 1000
 
@@ -1507,4 +1506,141 @@ async def run_txt_batch(
                     counters["last_card"]  = fullz
                 await update_stats(charged=1)
                 async with aiohttp.ClientSession() as hs:
-                    brand, card_type, level, bank, country_name, flag, _ = await get_bin_d
+                    brand, card_type, level, bank, country_name, flag, _ = await get_bin_details(cc, hs)
+                result = _build_result_txt(
+                    "CHARGED", display_msg, fullz, ip,
+                    bank=bank, card_type=card_type, brand=brand, level=level,
+                    country_name=country_name, flag=flag, extra_label=taken,
+                )
+                await client.send_message(message.chat.id, result, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                await send_log(client, "Charged 🔥", uid, user_name)
+
+            elif raw_status == "APPROVED":
+                async with cnt_lock:
+                    counters["checked"]   += 1
+                    counters["approved"]  += 1
+                    counters["last_resp"]  = "Approved ✅"
+                    counters["last_card"]  = fullz
+                await update_stats(approved=1)
+                async with aiohttp.ClientSession() as hs:
+                    brand, card_type, level, bank, country_name, flag, _ = await get_bin_details(cc, hs)
+                result = _build_result_txt(
+                    "APPROVED", display_msg, fullz, ip,
+                    bank=bank, card_type=card_type, brand=brand, level=level,
+                    country_name=country_name, flag=flag, extra_label=taken,
+                )
+                await client.send_message(message.chat.id, result, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                await send_log(client, "Approved ✅", uid, user_name)
+
+            elif raw_status == "3DS":
+                async with cnt_lock:
+                    counters["checked"]   += 1
+                    counters["tds"]       += 1
+                    counters["last_resp"]  = "3DS"
+                    counters["last_card"]  = fullz
+                await update_stats(tds=1)
+
+            elif raw_status == "ERROR":
+                async with cnt_lock:
+                    counters["checked"]   += 1
+                    counters["error"]     += 1
+                    counters["last_resp"]  = fmt_msg(display_msg) or "Error"
+                    counters["last_card"]  = fullz
+                    error_cards.append(fullz)
+                await update_stats(error=1)
+
+            else:
+                async with cnt_lock:
+                    counters["checked"]   += 1
+                    counters["declined"]  += 1
+                    counters["last_resp"]  = fmt_msg(display_msg) or "Declined"
+                    counters["last_card"]  = fullz
+                await update_stats(declined=1)
+
+            await update_monitor()
+
+        except Exception as e:
+            async with cnt_lock:
+                counters["checked"]   += 1
+                counters["error"]     += 1
+                counters["last_resp"]  = str(e)[:40]
+                counters["last_card"]  = fullz
+                error_cards.append(fullz)
+            await update_stats(error=1)
+            await update_monitor()
+
+    batch_size = 5
+    i          = 0
+
+    while i < len(cards):
+        if stop_txt.get(uid):
+            break
+        batch = cards[i : i + batch_size]
+        await asyncio.gather(*[process_one(c) for c in batch])
+        i += batch_size
+
+    stopped         = stop_txt.get(uid, False)
+    active_txt[uid] = False
+    stop_txt[uid]   = False
+    local_executor.shutdown(wait=False)
+
+    final = (
+        f"<b>{'Process Stopped ⏹' if stopped else 'Process Completed ✅'}\n"
+        f"Checked: {counters['checked']}/{total}\n"
+        f"━━━━━━━━━━━━━\n"
+        f"Charged: {counters['charged']}\n"
+        f"Approved: {counters['approved']}\n"
+        f"3DS: {counters['tds']}\n"
+        f"Decline: {counters['declined']}\n"
+        f"Error: {counters['error']}</b>"
+    )
+    try:
+        await monitor_msg.edit_text(final, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    except Exception:
+        pass
+
+    unchecked = list(cards[i:]) if i < len(cards) else []
+    if limit_reached and len(full_cards) > MAX_CARDS:
+        unchecked += full_cards[MAX_CARDS:]
+
+    chat_id = message.chat.id
+    await _send_unchecked(client, chat_id, uid, unchecked, limit_reached)
+    await _send_error_cards(client, chat_id, uid, error_cards)
+
+
+    if __name__ == "__main__":
+    print("Bot running... Press Ctrl+C to stop.")
+    loop = asyncio.get_event_loop()
+
+    async def _runner():
+        print("[BOT] Starting Pyrogram client...")
+        await app.start()
+        print("[BOT] Pyrogram client started.")
+
+        me = await app.get_me()
+        print(f"[BOT] Logged in as @{me.username} (id={me.id})")
+
+        await _test_chat(LOG_GROUP_ID, "LOG")
+
+        print("[BOT] Now idling — press Ctrl+C to stop.")
+        await asyncio.Event().wait()
+
+    exit_code = 0
+    try:
+        loop.run_until_complete(_runner())
+    except (KeyboardInterrupt, SystemExit):
+        print("\n[BOT] Stopping...")
+    except Exception as e:
+        import traceback
+        print(f"\n[BOT] FATAL: {type(e).__name__}: {e}", file=sys.stderr)
+        traceback.print_exc()
+        exit_code = 1
+    finally:
+        try:
+            loop.run_until_complete(app.stop())
+        except Exception:
+            pass
+        executor.shutdown(wait=False)
+        print("[BOT] Stopped.")
+
+    sys.exit(exit_code)
